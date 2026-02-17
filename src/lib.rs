@@ -2,15 +2,18 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use bitcoin_hashes::{sha256, HashEngine};
 use breccia::{self, Breccia, BrecciaMut};
-use bitcoin_hashes::{HashEngine, sha256};
-use thiserror::Error;
 use opentimestamps::timestamp::Timestamp;
+use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The position within the source file that the timestamp corresponds to.
     pub idx: u64,
+
+    /// Unix timestamp (seconds since epoch) when this entry was created.
+    pub unix_time: u64,
 
     /// The most recent midstate as of `idx`.
     ///
@@ -25,12 +28,23 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn new(idx: u64, midstate: [u8; 32], timestamp: Timestamp<sha256::Hash>) -> Self {
-        Self { idx, midstate, timestamp }
+    pub fn new(
+        idx: u64,
+        unix_time: u64,
+        midstate: [u8; 32],
+        timestamp: Timestamp<sha256::Hash>,
+    ) -> Self {
+        Self {
+            idx,
+            unix_time,
+            midstate,
+            timestamp,
+        }
     }
 
     pub fn serialize(&self, w: &mut impl io::Write) -> io::Result<()> {
         w.write_all(&self.idx.to_le_bytes())?;
+        w.write_all(&self.unix_time.to_le_bytes())?;
         w.write_all(&self.midstate[..])?;
         w.write_all(self.timestamp.msg().as_ref())?;
         self.timestamp.serialize(w)
@@ -41,6 +55,10 @@ impl Entry {
         r.read_exact(&mut idx[..])?;
         let idx = u64::from_le_bytes(idx);
 
+        let mut unix_time = [0u8; 8];
+        r.read_exact(&mut unix_time[..])?;
+        let unix_time = u64::from_le_bytes(unix_time);
+
         let mut midstate = [0u8; 32];
         r.read_exact(&mut midstate[..])?;
 
@@ -48,8 +66,14 @@ impl Entry {
         r.read_exact(&mut digest[..])?;
         let digest = sha256::Hash::from_byte_array(digest);
 
-        let timestamp = Timestamp::deserialize(digest, r).expect("FIXME: handle timestamp deserialization error");
-        Ok(Self { idx, midstate, timestamp })
+        let timestamp = Timestamp::deserialize(digest, r)
+            .expect("FIXME: handle timestamp deserialization error");
+        Ok(Self {
+            idx,
+            unix_time,
+            midstate,
+            timestamp,
+        })
     }
 }
 
@@ -76,7 +100,7 @@ impl breccia::Header for Header {
     fn deserialize(src: &[u8]) -> Result<Self, HeaderError> {
         match src[0] {
             0 => Ok(Self {}),
-            major => Err(HeaderError { major })
+            major => Err(HeaderError { major }),
         }
     }
 }
@@ -97,22 +121,17 @@ impl std::ops::Deref for JournalMut {
 
     fn deref(&self) -> &Journal {
         // SAFETY: Journal is repr(transparent)
-        unsafe {
-            &*(&*self.breccia as *const Breccia<Header> as *const Journal)
-        }
+        unsafe { &*(&*self.breccia as *const Breccia<Header> as *const Journal) }
     }
 }
 
 #[derive(Error, Debug)]
-pub enum GetEntryError {
-}
+pub enum GetEntryError {}
 
 impl Journal {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let breccia = Breccia::open(path)?;
-        Ok(Self {
-            breccia
-        })
+        Ok(Self { breccia })
     }
 
     /// Returns the first entry with an index >= `idx`
@@ -124,7 +143,7 @@ impl Journal {
                 Ok(entry) => entry,
                 Err(err) => {
                     todo!("unhandled deserialization error: {:?}", err);
-                },
+                }
             };
 
             if idx < entry.idx {
@@ -142,12 +161,55 @@ impl Journal {
             } else if entry.idx == idx {
                 best_entry = Some(entry);
                 Ok(Some(()))
-            } else { // entry.idx < idx
+            } else {
+                // entry.idx < idx
                 Err(breccia::Search::Right)
             }
         });
 
         Ok(best_entry)
+    }
+
+    /// Returns the first entry with a unix_time >= `time`
+    pub fn get_entry_by_time(&self, time: u64) -> Result<Option<Entry>, GetEntryError> {
+        let mut best_entry: Option<Entry> = None;
+
+        let _ = self.breccia.binary_search(|_offset, mut blob| {
+            let entry = match Entry::deserialize(&mut blob) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    todo!("unhandled deserialization error: {:?}", err);
+                }
+            };
+
+            if time < entry.unix_time {
+                best_entry = if let Some(prev_best_entry) = best_entry.take() {
+                    if entry.unix_time < prev_best_entry.unix_time {
+                        Some(entry)
+                    } else {
+                        Some(prev_best_entry)
+                    }
+                } else {
+                    Some(entry)
+                };
+
+                Err(breccia::Search::Left)
+            } else if entry.unix_time == time {
+                best_entry = Some(entry);
+                Ok(Some(()))
+            } else {
+                Err(breccia::Search::Right)
+            }
+        });
+
+        Ok(best_entry)
+    }
+
+    pub fn entries(&self) -> Vec<Result<Entry, io::Error>> {
+        self.breccia
+            .blobs()
+            .map(|(_offset, mut blob)| Entry::deserialize(&mut blob))
+            .collect()
     }
 
     /// Returns the last entry, if it exists.
@@ -159,7 +221,7 @@ impl Journal {
             Some((_offset, mut last_blob)) => {
                 let entry = Entry::deserialize(&mut last_blob)?;
                 Ok(Some(entry))
-            },
+            }
         }
     }
 }
@@ -185,7 +247,9 @@ impl JournalMut {
 
     pub fn write_entry(&mut self, entry: &Entry) -> io::Result<()> {
         let mut blob = vec![];
-        entry.serialize(&mut blob).expect("Write implementation on Vec can't fail");
+        entry
+            .serialize(&mut blob)
+            .expect("Write implementation on Vec can't fail");
 
         let _ = self.breccia.write_blob(&*blob)?;
         Ok(())
@@ -204,9 +268,15 @@ impl<F> IncrementalHasher<F> {
         let partial_block_len = self.hasher.n_bytes_hashed() % 64;
         let len_to_full_block = 64 - partial_block_len;
 
-        if let Some((partial, remainder)) = buf.split_at_checked(len_to_full_block.try_into().expect("64 to fit in usize")) {
+        if let Some((partial, remainder)) =
+            buf.split_at_checked(len_to_full_block.try_into().expect("64 to fit in usize"))
+        {
             self.hasher.input(partial);
-            let (new_midstate, _) = self.hasher.midstate().expect("midstate available").to_parts();
+            let (new_midstate, _) = self
+                .hasher
+                .midstate()
+                .expect("midstate available")
+                .to_parts();
             self.midstate = new_midstate;
 
             let blocks_in_remainder = remainder.len() / 64;
@@ -214,7 +284,11 @@ impl<F> IncrementalHasher<F> {
 
             if full_blocks.len() > 0 {
                 self.hasher.input(full_blocks);
-                let (new_midstate, _) = self.hasher.midstate().expect("midstate available").to_parts();
+                let (new_midstate, _) = self
+                    .hasher
+                    .midstate()
+                    .expect("midstate available")
+                    .to_parts();
                 self.midstate = new_midstate;
             }
 
@@ -255,14 +329,18 @@ impl<F: Read + Seek> IncrementalHasher<F> {
         fd.seek(SeekFrom::Start(block_aligned_idx))?;
 
         let mut partial_block = [0u8; 64];
-        let partial_block = &mut partial_block[0 .. (idx - block_aligned_idx).try_into().unwrap()];
+        let partial_block = &mut partial_block[0..(idx - block_aligned_idx).try_into().unwrap()];
         fd.read_exact(partial_block)?;
 
         let midstate = sha256::Midstate::new(state, block_aligned_idx);
         let mut hasher = sha256::HashEngine::from_midstate(midstate);
         hasher.input(partial_block);
 
-        Ok(Self { fd, midstate: state, hasher, })
+        Ok(Self {
+            fd,
+            midstate: state,
+            hasher,
+        })
     }
 }
 
@@ -277,26 +355,20 @@ impl<F: Read> IncrementalHasher<F> {
 
         while remaining_chunk.len() > 0 {
             match self.fd.read(remaining_chunk) {
-                Ok(0) => {
-                    break
-                },
+                Ok(0) => break,
                 Ok(len_read) => {
-                    remaining_chunk = &mut remaining_chunk[len_read .. ];
-                },
-                Err(err) if err.kind() == ErrorKind::Interrupted => {
-                    continue
-                },
-                Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
-                    break
-                },
+                    remaining_chunk = &mut remaining_chunk[len_read..];
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
                 Err(err) => {
                     return Err(err);
                 }
             }
-        };
+        }
 
         let remaining_chunk_len = remaining_chunk.len();
-        let chunk = &chunk[0 .. N - remaining_chunk_len];
+        let chunk = &chunk[0..N - remaining_chunk_len];
         self.input(chunk);
 
         if remaining_chunk_len > 0 {
@@ -317,8 +389,8 @@ mod tests {
 
     use tempfile::{tempfile, NamedTempFile};
 
-    use opentimestamps::timestamp::TimestampBuilder;
     use opentimestamps::attestation::Attestation;
+    use opentimestamps::timestamp::TimestampBuilder;
 
     #[test]
     fn create() -> io::Result<()> {
@@ -334,15 +406,15 @@ mod tests {
         assert_eq!(journal.get_entry(u64::MAX).unwrap(), None);
 
         let empty_ts = TimestampBuilder::new(sha256::Hash::from_byte_array([0; 32]))
-                                        .finish_with_attestation(Attestation::Bitcoin { block_height: 0 });
+            .finish_with_attestation(Attestation::Bitcoin { block_height: 0 });
 
-        let entry0 = Entry::new(0, [0; 32], empty_ts.clone());
+        let entry0 = Entry::new(0, 1000, [0; 32], empty_ts.clone());
         journal.write_entry(&entry0)?;
 
         assert_eq!(&journal.get_entry(0).unwrap().unwrap(), &entry0);
         // assert_eq!(journal.get_entry(1).unwrap(), None);
 
-        let entry100 = Entry::new(100, [0; 32], empty_ts.clone());
+        let entry100 = Entry::new(100, 2000, [0; 32], empty_ts.clone());
         journal.write_entry(&entry100)?;
 
         assert_eq!(&journal.get_entry(0).unwrap().unwrap(), &entry0);
@@ -355,10 +427,10 @@ mod tests {
 
     #[test]
     fn incremental_hasher_input() {
-        for l in 0 .. 129 {
+        for l in 0..129 {
             let buf = vec![0; l];
 
-            for j in 0 .. l {
+            for j in 0..l {
                 let mut hasher = IncrementalHasher::new(());
                 assert_eq!(sha256::Hash::hash(&[]), hasher.finalize());
 
@@ -385,19 +457,25 @@ mod tests {
 
         let empty_midstate = sha256::HashEngine::new().midstate().unwrap();
         let empty_hash = sha256::Hash::hash(&*expected);
-        assert_eq!(hasher.hash_next_chunk()?,
-                   Some((empty_midstate, empty_hash, 0)));
+        assert_eq!(
+            hasher.hash_next_chunk()?,
+            Some((empty_midstate, empty_hash, 0))
+        );
         assert_eq!(hasher.finalize(), empty_hash);
 
         expected.push(0u8);
         let _ = log_write_fd.write_all(&[0]);
-        assert_eq!(hasher.hash_next_chunk()?,
-                   Some((empty_midstate, sha256::Hash::hash(&*expected), 1)));
+        assert_eq!(
+            hasher.hash_next_chunk()?,
+            Some((empty_midstate, sha256::Hash::hash(&*expected), 1))
+        );
 
-        expected.extend(&[1,2,3,4,5,6,7,8,9]);
-        let _ = log_write_fd.write_all(&[1,2,3,4,5,6,7,8,9]);
-        assert_eq!(hasher.hash_next_chunk()?,
-                   Some((empty_midstate, sha256::Hash::hash(&*expected), 10)));
+        expected.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let _ = log_write_fd.write_all(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(
+            hasher.hash_next_chunk()?,
+            Some((empty_midstate, sha256::Hash::hash(&*expected), 10))
+        );
 
         expected.extend(vec![0; 54]);
         let _ = log_write_fd.write_all(&[0; 54]);
@@ -405,13 +483,17 @@ mod tests {
         engine.input(&*expected);
         let expected_midstate = engine.midstate().unwrap();
 
-        assert_eq!(hasher.hash_next_chunk()?,
-                   Some((expected_midstate, sha256::Hash::hash(&*expected), 64)));
+        assert_eq!(
+            hasher.hash_next_chunk()?,
+            Some((expected_midstate, sha256::Hash::hash(&*expected), 64))
+        );
 
         expected.push(1);
         let _ = log_write_fd.write_all(&[1]);
-        assert_eq!(hasher.hash_next_chunk()?,
-                   Some((expected_midstate, sha256::Hash::hash(&*expected), 65)));
+        assert_eq!(
+            hasher.hash_next_chunk()?,
+            Some((expected_midstate, sha256::Hash::hash(&*expected), 65))
+        );
 
         Ok(())
     }
