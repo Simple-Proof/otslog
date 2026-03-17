@@ -162,7 +162,8 @@ async fn stamp_command(args: StampArgs) -> Result<(), Box<dyn std::error::Error>
 
             otslog.write_entry(&entry)?;
             last_stamped_idx = Some(idx);
-            eprintln!("Stamped offset {idx}");
+            let midstate_hex: String = midstate.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("Stamped offset={idx} time={unix_time} midstate={midstate_hex}");
         } else {
             let idle_start = *idle_since.get_or_insert_with(tokio::time::Instant::now);
             if let Some(idle_timeout) = args.idle_timeout {
@@ -204,7 +205,13 @@ async fn extract_command(args: ExtractArgs) -> Result<(), Box<dyn std::error::Er
     };
 
     if let Some(entry) = entry {
-        let truncated_src_path = args.src_path.with_added_extension(entry.idx.to_string());
+        let truncated_src_path = {
+            let stem = args.src_path.file_stem().unwrap_or_default().to_string_lossy();
+            let ext = args.src_path.extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            args.src_path.with_file_name(format!("{stem}[{}]{ext}", entry.idx))
+        };
         let mut truncated_src_fd = OpenOptions::new()
                                                .create_new(true)
                                                .write(true)
@@ -213,7 +220,7 @@ async fn extract_command(args: ExtractArgs) -> Result<(), Box<dyn std::error::Er
         let written = io::copy(&mut src_fd.take(entry.idx), &mut truncated_src_fd)?;
         assert_eq!(written, entry.idx); // TODO: how should we handle this?
 
-        let truncated_src_ots_path = dbg!(dbg!(truncated_src_path).with_added_extension("ots"));
+        let truncated_src_ots_path = dbg!(dbg!(&truncated_src_path).with_added_extension("ots"));
         let mut truncated_src_ots_fd = OpenOptions::new()
                                                    .create_new(true)
                                                    .write(true)
